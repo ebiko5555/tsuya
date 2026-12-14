@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta http-equiv="Cache-Control" content="no-cache, must-revalidate">
 <title>HAND &amp; LIGHT — 自分の手から、作品へ</title>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"
+<script src="../liquid-study-01/vendor/hands/hands.js"
         onerror="window.__mpFailed=true"></script>
 <style>
   :root{
@@ -2305,11 +2305,11 @@ function setSkinFx(key){
 }
 
 /* ================= MediaPipe（初期化を待ってから使う） ================= */
-const MP_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/';
+const handsAssetRoot = new URL('../liquid-study-01/vendor/hands/', document.baseURI).href;
 let liveHands = null, liveReady = null;
 
 function makeHands(opts){
-  const h = new Hands({locateFile: f => MP_CDN + f});
+  const h = new Hands({locateFile: f => handsAssetRoot + f});
   h.setOptions(opts);
   return h;
 }
@@ -2321,20 +2321,33 @@ function ensureLive(){
    片手だけにすると29ms・26fpsになる。スマホは片手で持つので2つ探す意味がない。 */
     liveHands = makeHands({maxNumHands:1, modelComplexity:0, minDetectionConfidence:0.5, minTrackingConfidence:0.3});
     liveHands.onResults(res => {
-      const lms = res.multiHandLandmarks || [];
-      if(lms.length){ lastSeenT = performance.now(); updateLandmarks(lms); }
-      else if(performance.now() - lastSeenT > 280){ smoothed.length = 0; nailState.length = 0; lastTrailPositions.clear(); }
-      liveBusy = false;
+      if(pendingSession !== trackingSession || mode !== 'live') return;
+      const now = performance.now();
+      expireLivePose(now);
+      const hand = res.multiHandLandmarks?.[0];
+      if(hand?.length === 21 && hand.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.y))){
+        updateLandmarks([hand], now);
+        lastSeenT = now;
+      }
     });
     liveReady = liveHands.initialize();
   }
   return liveReady;
 }
-let lastSeenT = 0;
-function updateLandmarks(lms){
-  const now = performance.now();
-  const dt = Math.min(0.1, Math.max(0.001, (now - (updateLandmarks._t||now-16))/1000));
-  updateLandmarks._t = now;
+const handHoldMs = 280;
+let lastSeenT = null;
+let trackingSession = 0, pendingSession = null;
+function clearLivePose(){
+  lastSeenT = null;
+  smoothed.length = 0;
+  nailState.length = 0;
+  lastTrailPositions.clear();
+}
+function expireLivePose(now){
+  if(lastSeenT !== null && now - lastSeenT >= handHoldMs) clearLivePose();
+}
+function updateLandmarks(lms, now){
+  const dt = Math.min(0.1, Math.max(0.001, (now - (lastSeenT ?? now-16))/1000));
   lms.forEach((lm,h) => {
     if(!smoothed[h] || smoothed[h].length !== lm.length){
       smoothed[h] = lm.map(p=>({x:p.x, y:p.y, vx:0, vy:0}));
@@ -2343,13 +2356,12 @@ function updateLandmarks(lms){
     lm.forEach((p,i)=>{
       const s = smoothed[h][i];
       [['x','vx'],['y','vy']].forEach(([ax,v])=>{
-        /* 26fps 出るようになったぶん、平滑を強めても遅れない。
-           実測で静止時の揺れが 72px→18px、角度が 19°→7° に下がった値 */
+        /* 微小なずれはゆっくり吸収し、その位置で止めた指にも追いつく。 */
         const d = p[ax]-s[ax];
-        if(Math.abs(d) < 0.0030){ s[v]*=0.5; return; }
-        const dv = d/dt;
-        s[v] += alphaFor(1.0, dt)*(dv - s[v]);
-        const cutoff = 0.55 + 32*Math.abs(s[v]);
+        const small = Math.abs(d) < 0.0030;
+        if(small) s[v]*=0.5;
+        else s[v] += alphaFor(1.0, dt)*(d/dt - s[v]);
+        const cutoff = small ? 0.55 : 0.55 + 32*Math.abs(s[v]);
         s[ax] += alphaFor(cutoff, dt)*d;
       });
     });
@@ -2366,6 +2378,8 @@ let cameraStarting=false;
 async function startCamera(){
   if(cameraStarting) return;
   cameraStarting=true;
+  trackingSession++;
+  clearLivePose();
   setStatus('準備しています…');
   const sourceCapture=document.body.classList.contains('source-camera-capture');
   if(!sourceCapture){
@@ -2395,10 +2409,7 @@ async function startCamera(){
     document.body.classList.remove('source-planning','photo-frozen');
     canvas.width = video.videoWidth||1280; canvas.height = video.videoHeight||720;
     mode = 'live';
-    smoothed = [];
-    nailState.length = 0;
     trails.length = 0;
-    lastTrailPositions.clear();
     $('startOverlay').style.display='none';
     $('liveBtns').style.display='flex';
     $('snapBar').style.display='none';
@@ -2417,7 +2428,6 @@ async function startCamera(){
 }
 
 /* 描画ループ：AIとは独立して映像を常に描く */
-let liveBusy = false;
 let handLostFrames = 0;
 
 function startLoops(){
@@ -2459,6 +2469,7 @@ function startLoops(){
         /* 素材撮影時はメッセージを維持し、シャッター時に消去する */
       }
       else{
+        expireLivePose(now);
         recordTrails();
         drawTrails(dt);
         drawNails(dt);
@@ -2475,11 +2486,21 @@ function startLoops(){
     }
     requestAnimationFrame(draw);
   })(lastT);
+  let lastFrame, lastMediaTime, lastFrameSession;
   (async function detect(){
-    if(mode === 'live' && !cameraStarting && video.readyState >= 2 && !liveBusy && !document.body.classList.contains('source-camera-capture')){
-      liveBusy = true;
-      try{ await liveHands.send({image: video}); }
-      catch(e){ liveBusy = false; }
+    if(mode === 'live' && !cameraStarting && video.readyState >= 2 && !document.body.classList.contains('source-camera-capture')){
+      const mediaTime = video.currentTime;
+      const frame = video.getVideoPlaybackQuality?.().totalVideoFrames || mediaTime;
+      // カメラでフレーム数を更新しないブラウザでも映像時刻から検出を再開する。
+      if(lastFrameSession !== trackingSession || frame !== lastFrame || Math.abs(mediaTime-lastMediaTime) >= 0.1){
+        lastFrame = frame;
+        lastMediaTime = mediaTime;
+        lastFrameSession = trackingSession;
+        pendingSession = trackingSession;
+        try{ await liveHands.send({image: video}); }
+        catch(e){ /* 次の映像フレームで再試行する。 */ }
+        finally{ pendingSession = null; }
+      }
     }
     requestAnimationFrame(detect);
   })();
@@ -2543,6 +2564,8 @@ function stampArtCaption(c, w, h){
 function doCapture(){
   if(document.body.classList.contains('source-camera-capture')){captureSourcePhoto();return;}
   mode = 'frozen';
+  trackingSession++;
+  clearLivePose();
   document.body.classList.add('photo-frozen');
   stampArtCaption(ctx, canvas.width, canvas.height);
   $('liveBtns').style.display='none';
@@ -2740,12 +2763,18 @@ function drawNails(dt=1/60){
     FINGERS.forEach(([tip,dip], fi)=>{
       const [tx,ty]=lmXY(lm[tip]), [dx,dy]=lmXY(lm[dip]);
       /* 奥行きで指節がつぶれても、爪がここまでしか小さくならないようにする */
-      const rawLen = Math.max(Math.hypot(tx-dx,ty-dy), handRef*MIN_LEN_RATIO[fi]);
+      const segment = Math.hypot(tx-dx,ty-dy);
+      const minLength = handRef*MIN_LEN_RATIO[fi];
+      const rawLen = Math.max(segment, minLength);
       if(rawLen < 4) return;
-      const rawAng = Math.atan2(ty-dy,tx-dx);
-      const st = nailState[hi*5+fi] || (nailState[hi*5+fi] = {len:rawLen, ang:rawAng});
+      const previous = nailState[hi*5+fi];
+      // 指先と第一関節が重なると向きは測れない。長さの下限とは別に扱う。
+      const hasDirection = segment >= Math.max(2, minLength*0.3);
+      if(!hasDirection && !previous) return;
+      const rawAng = hasDirection ? Math.atan2(ty-dy,tx-dx) : previous.ang;
+      const st = previous || (nailState[hi*5+fi] = {len:rawLen, ang:rawAng});
       const dLen = rawLen - st.len;
-      const dAng0 = ((rawAng - st.ang + Math.PI*3) % (Math.PI*2)) - Math.PI;
+      const dAng0 = Math.atan2(Math.sin(rawAng - st.ang), Math.cos(rawAng - st.ang));
       if(Math.abs(dLen) > st.len*0.035) st.len += dLen*Math.min(1, 0.12 + Math.abs(dLen)/st.len);
       if(Math.abs(dAng0) > 0.035) st.ang += dAng0*Math.min(1, 0.15 + Math.abs(dAng0)*2);
       const len = st.len, ang = st.ang;
